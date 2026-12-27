@@ -17,7 +17,6 @@ Uso:
 import argparse
 import atexit
 import collections
-import curses
 import logging
 import os
 import pty
@@ -28,6 +27,11 @@ import signal
 import sys
 import time
 import tty
+
+try:
+    import curses
+except ImportError:      # serve solo per --tui
+    curses = None
 
 log = logging.getLogger("ft710")
 
@@ -333,7 +337,9 @@ class Rig:
         return (f"A={self.freq_a/1e6:.6f} MHz  B={self.freq_b/1e6:.6f} MHz  "
                 f"mode={self.d['modes'].get(self.mode, self.mode)}  "
                 f"bw={self.d['bws'].get(self.bw, self.bw)}  P={self.power} W  "
-                f"{'TX' if self.tx else 'TUNE' if self.tuning() else 'TX-CW' if self.keying() else 'RX'}  tuner={'on' if self.tuner else 'off'}  notch={'on' if self.notch_on else 'off'}")
+                f"{'TX' if self.tx else 'TUNE' if self.tuning() else 'TX-CW' if self.keying() else 'RX'}  "
+                f"notch={'on' if self.notch_on else 'off'}"
+                f"{'  tuner=on' if self.tuner else ''}")
 
 
 # --------------------------------------------------------------------------
@@ -417,9 +423,9 @@ class Tui:
         except (curses.error, UnicodeEncodeError):
             pass
 
-    def field(self, y, x, label, value, attr=curses.A_BOLD):
+    def field(self, y, x, label, value, attr=None):
         self.put(y, x, label)
-        self.put(y, x + 10, value, attr)
+        self.put(y, x + 10, value, curses.A_BOLD if attr is None else attr)
 
     def bar(self, y, label, raw, color):
         n = round(self.BAR_WIDTH * raw / 255)
@@ -514,6 +520,8 @@ def main():
     args = ap.parse_args()
     if args.tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
         ap.error("--tui richiede un terminale interattivo")
+    if args.tui and curses is None:
+        ap.error("--tui richiede il modulo curses, assente in questo Python")
 
     logbuf = LogBuffer() if args.tui else None
     logging.basicConfig(handlers=[logbuf] if logbuf else None,
@@ -552,6 +560,7 @@ def serve(rig, master, delay, ui=None):
     buf = b""
     last_status = rig.status()
     last_tick = time.monotonic()
+    notify_freq = False      # notifica AI del VFO A ancora da inviare
     try:
         while True:
             r, _, _ = select.select([master, sys.stdin] if ui else [master], [], [], 0.1)
@@ -564,10 +573,12 @@ def serve(rig, master, delay, ui=None):
                 if not ui.update():
                     break
                 # con AI attivo la radio notifica da sola i cambi fatti dal pannello;
-                # se nessuno legge la porta si rinuncia, per non bloccarsi
-                if rig.ai and rig.freq_a != freq and select.select([], [master], [], 0)[1]:
+                # se la porta non e' scrivibile si riprova al giro dopo, per non bloccarsi
+                notify_freq = bool(rig.ai) and (notify_freq or rig.freq_a != freq)
+                if notify_freq and select.select([], [master], [], 0)[1]:
                     msg = rig.cmd_FA("")
                     os.write(master, msg.encode("ascii"))
+                    notify_freq = False
                     log.debug("TX  %s (AI)", msg)
             if master not in r:
                 st = rig.status()
