@@ -40,6 +40,10 @@ python3 ft710_emu.py -t
 Shows VFOs, RX/TX state, mode, bandwidth, power, meters, CW memories, the last CAT command and
 a short log, updated in place. Keys: `q` quit, `v` toggle logging of every command, `c` clear the log.
 
+The arrow keys work as the VFO A tuning knob: left/right select the digit (highlighted) to change,
+from 1 Hz to 10 MHz, up/down tune by that step. With auto-information on (`AI1;`) each change is
+also sent to the application as `FAnnnnnnnnn;`.
+
 ## Virtual serial port options
 
 ### 1. pty (default)
@@ -79,6 +83,7 @@ out-of-range values get `?;`.
 | `MD0` | operating mode |
 | `SH0` | IF bandwidth (both `SH0nn;` and the `SH00nn;` form used in the fldigi XML are accepted) |
 | `TX` | PTT: `TX1;` on, `TX0;` off, `TX;` read (`TX2;` while the CW keyer is sending) |
+| `AC` | antenna tuner: `AC000;` off/stop, `AC001;` on, `AC002;` or `AC003;` start tuning (3 s simulated carrier, then tuner on), `AC;` read. ATAS control is not supported |
 | `PC` | RF power in watts (5-100) |
 | `SM0` | S-meter (fluctuates in RX, 0 in TX) |
 | `RM5` | power meter (follows `PC` while transmitting) |
@@ -96,6 +101,7 @@ or `"?;"` for an error.
 
 - Reply formats were written from the CAT manual as remembered, not verified against a real FT-710.
   Some details may differ, in particular: `KY;` read, `TX2;` during CW keying, `KMn;` padding,
+  the `AC;` and `TX;` replies while tuning,
   the minimum power accepted by `PC`.
 - CAT timeouts, baud rates and VFO split/memory operation are not simulated.
 - No audio, no real RF behaviour: measurements are simulated.
