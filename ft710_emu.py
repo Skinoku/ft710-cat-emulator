@@ -12,9 +12,12 @@ Uso:
     ./ft710_emu.py                         # usa FT-710.xml nella dir corrente
     ./ft710_emu.py -x FT-710.xml -l /tmp/ttyFT710 -v
     ./ft710_emu.py -p /dev/ttyGS0          # usa una tty reale (gadget USB / tty0tty)
+    ./ft710_emu.py -t                      # schermata fissa (TUI) invece del log
 """
 import argparse
 import atexit
+import collections
+import curses
 import logging
 import os
 import pty
@@ -301,6 +304,149 @@ class Rig:
 
 
 # --------------------------------------------------------------------------
+# Interfaccia a schermo (curses)
+# --------------------------------------------------------------------------
+class LogBuffer(logging.Handler):
+    """Conserva le ultime righe di log per mostrarle nella TUI."""
+
+    def __init__(self, maxlen=500):
+        super().__init__()
+        self.lines = collections.deque(maxlen=maxlen)
+
+    def emit(self, record):
+        self.lines.append((record.levelno, self.format(record)))
+
+
+class Tui:
+    REFRESH = 0.1        # secondi tra due ridisegni
+    BAR_WIDTH = 40
+
+    def __init__(self, scr, rig, port, logbuf):
+        self.scr, self.rig, self.port, self.logbuf = scr, rig, port, logbuf
+        self.commands = self.errors = 0
+        self.last = None             # (istante, comando, risposta)
+        self.next_draw = 0.0
+        scr.nodelay(True)
+        self.red = self.green = self.yellow = curses.A_BOLD
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            for i, col in enumerate((curses.COLOR_RED, curses.COLOR_GREEN,
+                                     curses.COLOR_YELLOW), start=1):
+                curses.init_pair(i, col, -1)
+            self.red, self.green, self.yellow = (
+                curses.color_pair(i) | curses.A_BOLD for i in (1, 2, 3))
+
+    def command(self, cmd, reply):
+        self.commands += 1
+        self.errors += reply == "?;"
+        self.last = (time.monotonic(), cmd, reply)
+
+    def update(self):
+        """Gestisce i tasti e ridisegna. Ritorna False se l'utente vuole uscire."""
+        while (key := self.scr.getch()) != -1:
+            if key in (ord("q"), ord("Q")):
+                return False
+            if key in (ord("v"), ord("V")):
+                verbose = log.getEffectiveLevel() <= logging.DEBUG
+                log.setLevel(logging.INFO if verbose else logging.DEBUG)
+            elif key in (ord("c"), ord("C")):
+                self.logbuf.lines.clear()
+            self.next_draw = 0.0
+        now = time.monotonic()
+        if now >= self.next_draw:
+            self.next_draw = now + self.REFRESH
+            self.draw(now)
+        return True
+
+    def put(self, y, x, text, attr=0):
+        """addstr che taglia ai bordi e neutralizza i caratteri di controllo."""
+        h, w = self.scr.getmaxyx()
+        if y >= h or x >= w - 1:
+            return
+        text = "".join(c if c.isprintable() else "." for c in text)
+        try:
+            self.scr.addstr(y, x, text[:w - 1 - x], attr)
+        except (curses.error, UnicodeEncodeError):
+            pass
+
+    def field(self, y, x, label, value, attr=curses.A_BOLD):
+        self.put(y, x, label)
+        self.put(y, x + 10, value, attr)
+
+    def bar(self, y, label, raw, color):
+        n = round(self.BAR_WIDTH * raw / 255)
+        self.put(y, 1, label)
+        self.put(y, 11, "[")
+        self.put(y, 12, " " * n, color | curses.A_REVERSE)
+        self.put(y, 12 + n, "." * (self.BAR_WIDTH - n), curses.A_DIM)
+        self.put(y, 12 + self.BAR_WIDTH, f"] {raw:3d}/255")
+
+    def draw(self, now):
+        rig, d = self.rig, self.rig.d
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+
+        self.put(0, 0, f" FT-710 CAT  {self.port}".ljust(w), curses.A_REVERSE)
+
+        if rig.tx:
+            state, attr = " TX ", self.red | curses.A_REVERSE
+        elif rig.keying():
+            state, attr = " TX-CW ", self.red | curses.A_REVERSE
+        else:
+            state, attr = " RX ", self.green | curses.A_REVERSE
+        self.field(2, 1, "VFO A", f"{rig.freq_a / 1e6:10.6f} MHz")
+        self.field(3, 1, "VFO B", f"{rig.freq_b / 1e6:10.6f} MHz")
+        self.put(2, 38, state, attr)
+        if rig.keying():
+            self.put(3, 38, f"memoria {rig.cw_msg}, ancora {rig.cw_until - now:.1f} s",
+                     self.yellow)
+
+        self.field(5, 1, "Modo", d["modes"].get(rig.mode, rig.mode))
+        self.field(5, 38, "Banda", d["bws"].get(rig.bw, rig.bw) + " Hz")
+        self.field(6, 1, "Potenza", f"{rig.power} W")
+        self.field(6, 38, "Notch", ("on" if rig.notch_on else "off")
+                   + f"  {rig.notch_freq * 10} Hz")
+        self.field(7, 1, "Keyer", f"{rig.kspeed} WPM")
+        self.field(7, 38, "AI", "on" if rig.ai else "off")
+
+        self.bar(9, "S-meter", rig.smeter_now(), self.green)
+        self.bar(10, "Potenza", rig.pwr_raw_now(), self.red)
+
+        y = 12
+        for n, text in rig.kmem.items():
+            if text:
+                self.field(y, 1, f"CW mem {n}", text)
+                y += 1
+        if y > 12:
+            y += 1
+
+        self.field(y, 1, "Comandi", str(self.commands))
+        self.field(y, 38, "Errori", str(self.errors),
+                   self.red if self.errors else curses.A_BOLD)
+        if self.last:
+            t, cmd, reply = self.last
+            self.field(y + 1, 1, "Ultimo", f"{cmd};  ->  {reply or '(nessuna risposta)'}"
+                       f"  ({now - t:.0f} s fa)", self.red if reply == "?;" else curses.A_BOLD)
+
+        y += 3
+        verbose = log.getEffectiveLevel() <= logging.DEBUG
+        self.put(y, 0, f"-- Log ({'tutti i comandi' if verbose else 'solo eventi'}) ".ljust(w, "-"),
+                 curses.A_DIM)
+        rows = h - y - 2
+        if rows > 0:
+            for i, (level, line) in enumerate(list(self.logbuf.lines)[-rows:], start=1):
+                self.put(y + i, 1, line, self.yellow if level >= logging.WARNING else 0)
+        self.put(h - 1, 0, " q esci   v log comandi si/no   c pulisci log ".ljust(w),
+                 curses.A_REVERSE)
+        self.scr.refresh()
+
+
+# --------------------------------------------------------------------------
 # Loop principale sulla pty
 # --------------------------------------------------------------------------
 def main():
@@ -314,9 +460,15 @@ def main():
     ap.add_argument("-d", "--delay", type=float, default=0.0,
                     help="ritardo simulato della risposta, in ms")
     ap.add_argument("-v", "--verbose", action="store_true", help="logga ogni comando")
+    ap.add_argument("-t", "--tui", action="store_true",
+                    help="mostra lo stato della radio in una schermata fissa")
     args = ap.parse_args()
+    if args.tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        ap.error("--tui richiede un terminale interattivo")
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+    logbuf = LogBuffer() if args.tui else None
+    logging.basicConfig(handlers=[logbuf] if logbuf else None,
+                        level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s.%(msecs)03d %(message)s", datefmt="%H:%M:%S")
     rig = Rig(load_rigdef(args.xml))
 
@@ -337,8 +489,17 @@ def main():
 
     log.info("FT-710 emulato pronto. Porta: %s -> %s  (baud nominale %s, 8N1)",
              args.link, pts, rig.d.get("baud", 38400))
-    log.info("Stato iniziale: %s", rig.status())
+    if args.tui:
+        port = args.link if args.link == pts else f"{args.link} -> {pts}"
+        curses.wrapper(lambda scr: serve(rig, master, args.delay,
+                                         Tui(scr, rig, port, logbuf)))
+    else:
+        log.info("Stato iniziale: %s", rig.status())
+        serve(rig, master, args.delay)
 
+
+def serve(rig, master, delay, ui=None):
+    """Risponde ai comandi CAT; con ui aggiorna la schermata invece di loggare lo stato."""
     buf = b""
     last_status = rig.status()
     last_tick = time.monotonic()
@@ -349,9 +510,11 @@ def main():
             if now - last_tick > 0.2:
                 rig.tick_smeter()
                 last_tick = now
+            if ui and not ui.update():
+                break
             if not r:
                 st = rig.status()
-                if st != last_status:
+                if st != last_status and not ui:
                     log.info("%s", st)
                     last_status = st
                 continue
@@ -369,12 +532,14 @@ def main():
                 reply = rig.handle(cmd)
                 log.debug("RX  %s;", cmd)
                 if reply is not None:
-                    if args.delay:
-                        time.sleep(args.delay / 1000.0)
+                    if delay:
+                        time.sleep(delay / 1000.0)
                     os.write(master, reply.encode("ascii"))
                     log.debug("TX  %s", reply)
+                if ui:
+                    ui.command(cmd, reply)
                 st = rig.status()
-                if st != last_status:
+                if st != last_status and not ui:
                     log.info("%s", st)
                     last_status = st
     except KeyboardInterrupt:

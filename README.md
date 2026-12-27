@@ -29,6 +29,16 @@ Options:
 | `-p, --port DEV` | open an existing tty instead of creating a pty (e.g. `/dev/ttyGS0`, `/dev/tnt1`) |
 | `-d, --delay MS` | simulated reply latency in milliseconds |
 | `-v, --verbose` | log every command and reply |
+| `-t, --tui` | show the radio state on a fixed full-screen display instead of scrolling log lines |
+
+### Full-screen display
+
+```bash
+python3 ft710_emu.py -t
+```
+
+Shows VFOs, RX/TX state, mode, bandwidth, power, meters, CW memories, the last CAT command and
+a short log, updated in place. Keys: `q` quit, `v` toggle logging of every command, `c` clear the log.
 
 ## Virtual serial port options
 
