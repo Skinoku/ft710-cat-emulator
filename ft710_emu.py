@@ -12,9 +12,11 @@ Uso:
     ./ft710_emu.py                         # usa FT-710.xml nella dir corrente
     ./ft710_emu.py -x FT-710.xml -l /tmp/ttyFT710 -v
     ./ft710_emu.py -p /dev/ttyGS0          # usa una tty reale (gadget USB / tty0tty)
+    ./ft710_emu.py -t                      # schermata fissa (TUI) invece del log
 """
 import argparse
 import atexit
+import collections
 import logging
 import os
 import pty
@@ -26,10 +28,17 @@ import sys
 import time
 import tty
 
+try:
+    import curses
+except ImportError:      # serve solo per --tui
+    curses = None
+
 log = logging.getLogger("ft710")
 
 MIN_POWER_W = 5      # l'FT-710 non accetta meno di 5 W (modifica se serve)
 MAX_POWER_W = 100
+TUNE_SECONDS = 3.0   # durata simulata dell'accordo
+TUNE_POWER_W = 10    # potenza emessa durante l'accordo
 RIG_ID = "0800"      # risposta a "ID;"
 
 
@@ -126,6 +135,9 @@ class Rig:
         self.kmem = {n: "" for n in range(1, 6)}   # memorie messaggi CW 1..5
         self.cw_until = 0.0      # istante di fine trasmissione CW da keyer
         self.cw_msg = 0
+        self.tuner = 0           # accordatore: 0 = off, 1 = on
+        self.tune_until = 0.0    # istante di fine accordo
+        self.tune_code = "2"     # codice P3 con cui e' stato avviato l'accordo
 
     # -- misure simulate ----------------------------------------------------
     def tick_smeter(self):
@@ -141,8 +153,11 @@ class Rig:
     def keying(self):
         return time.monotonic() < self.cw_until
 
+    def tuning(self):
+        return time.monotonic() < self.tune_until
+
     def transmitting(self):
-        return bool(self.tx) or self.keying()
+        return bool(self.tx) or self.keying() or self.tuning()
 
     def smeter_now(self):
         return 0 if self.transmitting() else self.smeter
@@ -151,7 +166,8 @@ class Rig:
         if not self.transmitting():
             return 0
         jitter = random.uniform(0.97, 1.0)
-        return min(255, self.watts_to_raw(self.power * jitter))
+        watts = min(self.power, TUNE_POWER_W) if self.tuning() else self.power
+        return min(255, self.watts_to_raw(watts * jitter))
 
     # -- helper -------------------------------------------------------------
     def _freq(self, arg, attr):
@@ -163,6 +179,12 @@ class Rig:
                 setattr(self, attr, f)
                 return None
         return "?;"
+
+    def tune_vfo(self, delta):
+        """Sposta il VFO A di delta Hz (manopola); fuori banda non fa nulla."""
+        f = self.freq_a + delta
+        if self.d["fmin"] <= f <= self.d["fmax"]:
+            self.freq_a = f
 
     # -- dispatcher ---------------------------------------------------------
     def handle(self, cmd):
@@ -210,9 +232,27 @@ class Rig:
 
     def cmd_TX(self, a):
         if a == "":
-            return f"TX{2 if (self.keying() and not self.tx) else self.tx};"
+            return f"TX{2 if (self.transmitting() and not self.tx) else self.tx};"
         if a in ("0", "1"):
             self.tx = int(a)
+            return None
+        return "?;"
+
+    def cmd_AC(self, a):
+        # AC;      -> AC00n (n: 0 = off, 1 = on, 2/3 = accordo in corso)
+        # AC000;   -> tuner off / stop accordo     AC001; -> tuner on
+        # AC002; / AC003;  -> avvia l'accordo (Hamlib usa AC003 per l'FT-710)
+        if a == "":
+            return f"AC00{self.tune_code if self.tuning() else self.tuner};"
+        if a in ("000", "001"):
+            self.tuner = int(a[2])
+            self.tune_until = 0.0
+            return None
+        if a in ("002", "003"):
+            self.tuner = 1       # a fine accordo il tuner resta inserito
+            self.tune_code = a[2]
+            self.tune_until = time.monotonic() + TUNE_SECONDS
+            log.info("Accordo antenna avviato (%.1f s)", TUNE_SECONDS)
             return None
         return "?;"
 
@@ -297,7 +337,168 @@ class Rig:
         return (f"A={self.freq_a/1e6:.6f} MHz  B={self.freq_b/1e6:.6f} MHz  "
                 f"mode={self.d['modes'].get(self.mode, self.mode)}  "
                 f"bw={self.d['bws'].get(self.bw, self.bw)}  P={self.power} W  "
-                f"{'TX-CW' if self.keying() and not self.tx else 'TX' if self.tx else 'RX'}  notch={'on' if self.notch_on else 'off'}")
+                f"{'TX' if self.tx else 'TUNE' if self.tuning() else 'TX-CW' if self.keying() else 'RX'}  "
+                f"notch={'on' if self.notch_on else 'off'}"
+                f"{'  tuner=on' if self.tuner else ''}")
+
+
+# --------------------------------------------------------------------------
+# Interfaccia a schermo (curses)
+# --------------------------------------------------------------------------
+class LogBuffer(logging.Handler):
+    """Conserva le ultime righe di log per mostrarle nella TUI."""
+
+    def __init__(self, maxlen=500):
+        super().__init__()
+        self.lines = collections.deque(maxlen=maxlen)
+
+    def emit(self, record):
+        self.lines.append((record.levelno, self.format(record)))
+
+
+class Tui:
+    REFRESH = 0.1        # secondi tra due ridisegni
+    BAR_WIDTH = 40
+    MAX_DIGIT = 7        # cifra piu' alta selezionabile: 10^7 = 10 MHz
+
+    def __init__(self, scr, rig, port, logbuf):
+        self.scr, self.rig, self.port, self.logbuf = scr, rig, port, logbuf
+        self.commands = self.errors = 0
+        self.last = None             # (istante, comando, risposta)
+        self.next_draw = 0.0
+        self.digit = 3               # cifra del VFO A da variare: passo 10^digit Hz
+        scr.nodelay(True)
+        self.red = self.green = self.yellow = curses.A_BOLD
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            for i, col in enumerate((curses.COLOR_RED, curses.COLOR_GREEN,
+                                     curses.COLOR_YELLOW), start=1):
+                curses.init_pair(i, col, -1)
+            self.red, self.green, self.yellow = (
+                curses.color_pair(i) | curses.A_BOLD for i in (1, 2, 3))
+
+    def command(self, cmd, reply):
+        self.commands += 1
+        self.errors += reply == "?;"
+        self.last = (time.monotonic(), cmd, reply)
+
+    def update(self):
+        """Gestisce i tasti e ridisegna. Ritorna False se l'utente vuole uscire."""
+        while (key := self.scr.getch()) != -1:
+            if key in (ord("q"), ord("Q")):
+                return False
+            if key in (ord("v"), ord("V")):
+                verbose = log.getEffectiveLevel() <= logging.DEBUG
+                log.setLevel(logging.INFO if verbose else logging.DEBUG)
+            elif key in (ord("c"), ord("C")):
+                self.logbuf.lines.clear()
+            elif key == curses.KEY_UP:
+                self.rig.tune_vfo(10 ** self.digit)
+            elif key == curses.KEY_DOWN:
+                self.rig.tune_vfo(-10 ** self.digit)
+            elif key == curses.KEY_LEFT:
+                self.digit = min(self.digit + 1, self.MAX_DIGIT)
+            elif key == curses.KEY_RIGHT:
+                self.digit = max(self.digit - 1, 0)
+            self.next_draw = 0.0
+        now = time.monotonic()
+        if now >= self.next_draw:
+            self.next_draw = now + self.REFRESH
+            self.draw(now)
+        return True
+
+    def put(self, y, x, text, attr=0):
+        """addstr che taglia ai bordi e neutralizza i caratteri di controllo."""
+        h, w = self.scr.getmaxyx()
+        if y >= h or x >= w - 1:
+            return
+        text = "".join(c if c.isprintable() else "." for c in text)
+        try:
+            self.scr.addstr(y, x, text[:w - 1 - x], attr)
+        except (curses.error, UnicodeEncodeError):
+            pass
+
+    def field(self, y, x, label, value, attr=None):
+        self.put(y, x, label)
+        self.put(y, x + 10, value, curses.A_BOLD if attr is None else attr)
+
+    def bar(self, y, label, raw, color):
+        n = round(self.BAR_WIDTH * raw / 255)
+        self.put(y, 1, label)
+        self.put(y, 11, "[")
+        self.put(y, 12, " " * n, color | curses.A_REVERSE)
+        self.put(y, 12 + n, "." * (self.BAR_WIDTH - n), curses.A_DIM)
+        self.put(y, 12 + self.BAR_WIDTH, f"] {raw:3d}/255")
+
+    def draw(self, now):
+        rig, d = self.rig, self.rig.d
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+
+        self.put(0, 0, f" FT-710 CAT  {self.port}".ljust(w), curses.A_REVERSE)
+
+        if rig.tx:
+            state, attr = " TX ", self.red | curses.A_REVERSE
+        elif rig.tuning():
+            state, attr = " TUNE ", self.red | curses.A_REVERSE
+        elif rig.keying():
+            state, attr = " TX-CW ", self.red | curses.A_REVERSE
+        else:
+            state, attr = " RX ", self.green | curses.A_REVERSE
+        freq = f"{rig.freq_a / 1e6:10.6f} MHz"
+        self.field(2, 1, "VFO A", freq)
+        col = 9 - self.digit - (self.digit >= 6)     # salta il punto decimale
+        self.put(2, 11 + col, freq[col], curses.A_BOLD | curses.A_REVERSE)
+        self.field(3, 1, "VFO B", f"{rig.freq_b / 1e6:10.6f} MHz")
+        self.put(2, 38, state, attr)
+        if rig.keying():
+            self.put(3, 38, f"memoria {rig.cw_msg}, ancora {rig.cw_until - now:.1f} s",
+                     self.yellow)
+
+        self.field(5, 1, "Modo", d["modes"].get(rig.mode, rig.mode))
+        self.field(5, 38, "Banda", d["bws"].get(rig.bw, rig.bw) + " Hz")
+        self.field(6, 1, "Potenza", f"{rig.power} W")
+        self.field(6, 38, "Notch", ("on" if rig.notch_on else "off")
+                   + f"  {rig.notch_freq * 10} Hz")
+        self.field(7, 1, "Keyer", f"{rig.kspeed} WPM")
+        self.field(7, 38, "AI", "on" if rig.ai else "off")
+        self.field(8, 1, "Tuner", "accordo..." if rig.tuning() else "on" if rig.tuner else "off")
+
+        self.bar(10, "S-meter", rig.smeter_now(), self.green)
+        self.bar(11, "Potenza", rig.pwr_raw_now(), self.red)
+
+        y = 13
+        for n, text in rig.kmem.items():
+            if text:
+                self.field(y, 1, f"CW mem {n}", text)
+                y += 1
+        if y > 13:
+            y += 1
+
+        self.field(y, 1, "Comandi", str(self.commands))
+        self.field(y, 38, "Errori", str(self.errors),
+                   self.red if self.errors else curses.A_BOLD)
+        if self.last:
+            t, cmd, reply = self.last
+            self.field(y + 1, 1, "Ultimo", f"{cmd};  ->  {reply or '(nessuna risposta)'}"
+                       f"  ({now - t:.0f} s fa)", self.red if reply == "?;" else curses.A_BOLD)
+
+        y += 3
+        verbose = log.getEffectiveLevel() <= logging.DEBUG
+        self.put(y, 0, f"-- Log ({'tutti i comandi' if verbose else 'solo eventi'}) ".ljust(w, "-"),
+                 curses.A_DIM)
+        rows = h - y - 2
+        if rows > 0:
+            for i, (level, line) in enumerate(list(self.logbuf.lines)[-rows:], start=1):
+                self.put(y + i, 1, line, self.yellow if level >= logging.WARNING else 0)
+        self.put(h - 1, 0, " q esci  v log comandi si/no  c pulisci log  su/giu' sintonia  sin/des passo ".ljust(w),
+                 curses.A_REVERSE)
+        self.scr.refresh()
 
 
 # --------------------------------------------------------------------------
@@ -314,9 +515,17 @@ def main():
     ap.add_argument("-d", "--delay", type=float, default=0.0,
                     help="ritardo simulato della risposta, in ms")
     ap.add_argument("-v", "--verbose", action="store_true", help="logga ogni comando")
+    ap.add_argument("-t", "--tui", action="store_true",
+                    help="mostra lo stato della radio in una schermata fissa")
     args = ap.parse_args()
+    if args.tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        ap.error("--tui richiede un terminale interattivo")
+    if args.tui and curses is None:
+        ap.error("--tui richiede il modulo curses, assente in questo Python")
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+    logbuf = LogBuffer() if args.tui else None
+    logging.basicConfig(handlers=[logbuf] if logbuf else None,
+                        level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s.%(msecs)03d %(message)s", datefmt="%H:%M:%S")
     rig = Rig(load_rigdef(args.xml))
 
@@ -337,21 +546,43 @@ def main():
 
     log.info("FT-710 emulato pronto. Porta: %s -> %s  (baud nominale %s, 8N1)",
              args.link, pts, rig.d.get("baud", 38400))
-    log.info("Stato iniziale: %s", rig.status())
+    if args.tui:
+        port = args.link if args.link == pts else f"{args.link} -> {pts}"
+        curses.wrapper(lambda scr: serve(rig, master, args.delay,
+                                         Tui(scr, rig, port, logbuf)))
+    else:
+        log.info("Stato iniziale: %s", rig.status())
+        serve(rig, master, args.delay)
 
+
+def serve(rig, master, delay, ui=None):
+    """Risponde ai comandi CAT; con ui aggiorna la schermata invece di loggare lo stato."""
     buf = b""
     last_status = rig.status()
     last_tick = time.monotonic()
+    notify_freq = False      # notifica AI del VFO A ancora da inviare
     try:
         while True:
-            r, _, _ = select.select([master], [], [], 0.1)
+            r, _, _ = select.select([master, sys.stdin] if ui else [master], [], [], 0.1)
             now = time.monotonic()
             if now - last_tick > 0.2:
                 rig.tick_smeter()
                 last_tick = now
-            if not r:
+            if ui:
+                freq = rig.freq_a
+                if not ui.update():
+                    break
+                # con AI attivo la radio notifica da sola i cambi fatti dal pannello;
+                # se la porta non e' scrivibile si riprova al giro dopo, per non bloccarsi
+                notify_freq = bool(rig.ai) and (notify_freq or rig.freq_a != freq)
+                if notify_freq and select.select([], [master], [], 0)[1]:
+                    msg = rig.cmd_FA("")
+                    os.write(master, msg.encode("ascii"))
+                    notify_freq = False
+                    log.debug("TX  %s (AI)", msg)
+            if master not in r:
                 st = rig.status()
-                if st != last_status:
+                if st != last_status and not ui:
                     log.info("%s", st)
                     last_status = st
                 continue
@@ -369,12 +600,14 @@ def main():
                 reply = rig.handle(cmd)
                 log.debug("RX  %s;", cmd)
                 if reply is not None:
-                    if args.delay:
-                        time.sleep(args.delay / 1000.0)
+                    if delay:
+                        time.sleep(delay / 1000.0)
                     os.write(master, reply.encode("ascii"))
                     log.debug("TX  %s", reply)
+                if ui:
+                    ui.command(cmd, reply)
                 st = rig.status()
-                if st != last_status:
+                if st != last_status and not ui:
                     log.info("%s", st)
                     last_status = st
     except KeyboardInterrupt:
